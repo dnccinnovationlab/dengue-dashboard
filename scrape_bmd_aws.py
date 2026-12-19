@@ -8,8 +8,9 @@ decoded here. Only new observation times are appended to the Google Sheet,
 so every run also back-fills anything that was published late.
 
 Env vars:
-  GOOGLE_SERVICE_ACCOUNT : service-account JSON (GitHub secret)
-  SHEET_ID               : Google spreadsheet id
+  GSHEET_JSON            : service-account JSON (GitHub secret)
+                           (GOOGLE_SERVICE_ACCOUNT also accepted)
+  SHEET_ID               : Google spreadsheet id (defaults to the BAMIS/BMD sheet)
   SHEET_TAB              : tab name (default BMD_AWS_Dhaka)
   DEBUG_DUMP             : "1" to save debug_dump.json
 """
@@ -27,7 +28,8 @@ from playwright.sync_api import sync_playwright
 
 URL = "https://server6.bmd.gov.bd/weather-condition/?stCode=41923"
 ST_CODE = "41923"
-SHEET_ID = os.environ["SHEET_ID"]
+SHEET_ID = os.environ.get(
+    "SHEET_ID", "1YKiQPMtUzd-AwU2cBYVozwfgKVRsHhrTBbc4KFFBQOM").strip()
 SHEET_TAB = os.environ.get("SHEET_TAB", "BMD_AWS_Dhaka")
 DEBUG_DUMP = os.environ.get("DEBUG_DUMP") == "1"
 UTC = timezone.utc
@@ -175,8 +177,27 @@ def build_table(rows, scraped_at):
     return sorted(out, key=lambda x: x[0])
 
 
+def load_credentials_json():
+    """Accept the secret under either name and fail with a clear message."""
+    raw = (os.environ.get("GSHEET_JSON")
+           or os.environ.get("GOOGLE_SERVICE_ACCOUNT") or "").strip()
+    if not raw:
+        sys.exit("ERROR: no Google credentials. Create a repository secret "
+                 "GSHEET_JSON containing the full service-account JSON file, "
+                 "and pass it in the workflow env.")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        sys.exit("ERROR: the Google credentials secret is not valid JSON. Paste "
+                 "the entire contents of the service-account .json file "
+                 "(starting with '{' and ending with '}').")
+
+
 def get_sheet():
-    info = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT"])
+    if not SHEET_ID:
+        sys.exit("ERROR: SHEET_ID is empty. Set it in the workflow env "
+                 "(the ID from the Google Sheet URL).")
+    info = load_credentials_json()
     creds = Credentials.from_service_account_info(
         info, scopes=["https://www.googleapis.com/auth/spreadsheets",
                       "https://www.googleapis.com/auth/drive"])
