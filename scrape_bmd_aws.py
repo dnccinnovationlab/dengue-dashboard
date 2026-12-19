@@ -1,23 +1,24 @@
 """
-BMD weather-condition scraper (Dhaka AWS, stCode=41923)
+BMD weather scraper (Dhaka station 41923)
 
-The page draws three time-series charts (temperature, humidity, rainfall)
-with JavaScript. This script opens it in headless Chromium, reads the data
-points straight out of the chart objects, merges the three series by
-timestamp, and appends only NEW timestamps to a Google Sheet. The first run
-therefore back-fills the whole "last 72 hours" window.
+The BMD page loads its data from public.php?public=lastdata&...&rows=true,
+which returns ~72 hours of 3-hourly SYNOP reports. Humidity is a plain field;
+temperature and rainfall are encoded inside the SYNOP text ("rbody") and are
+decoded here. Only new observation times are appended to the Google Sheet,
+so every run also back-fills anything that was published late.
 
 Env vars:
   GOOGLE_SERVICE_ACCOUNT : service-account JSON (GitHub secret)
   SHEET_ID               : Google spreadsheet id
   SHEET_TAB              : tab name (default BMD_AWS_Dhaka)
-  DEBUG_DUMP             : "1" to save debug_dump.json (charts, JSON calls, page text)
+  DEBUG_DUMP             : "1" to save debug_dump.json
 """
 
 import json
 import os
+import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import gspread
@@ -25,125 +26,25 @@ from google.oauth2.service_account import Credentials
 from playwright.sync_api import sync_playwright
 
 URL = "https://server6.bmd.gov.bd/weather-condition/?stCode=41923"
+ST_CODE = "41923"
 SHEET_ID = os.environ["SHEET_ID"]
 SHEET_TAB = os.environ.get("SHEET_TAB", "BMD_AWS_Dhaka")
 DEBUG_DUMP = os.environ.get("DEBUG_DUMP") == "1"
+UTC = timezone.utc
 DHAKA = ZoneInfo("Asia/Dhaka")
 
 HEADER = [
-    "observation_time", "temperature_c", "humidity_pct", "rainfall_mm",
-    "scraped_at_bdt", "station",
+    "observation_time_utc", "observation_time_bdt",
+    "temperature_c", "humidity_pct", "rainfall_mm", "rain_period_h",
+    "r_day_raw", "scraped_at_bdt", "station", "synop_report",
 ]
-FIELDS = ["temperature_c", "humidity_pct", "rainfall_mm"]
-# If chart titles can't be read, fall back to the page order of the charts
-PAGE_ORDER = ["temperature_c", "humidity_pct", "rainfall_mm"]
 
-# Reads every chart on the page, whichever common library draws it.
-JS_EXTRACT = r"""
-() => {
-  const charts = [];
-  const libs = {
-    highcharts: !!window.Highcharts, chartjs: !!window.Chart,
-    echarts: !!window.echarts, apexcharts: !!window.ApexCharts,
-    plotly: !!window.Plotly, amcharts: !!(window.am4charts || window.am5),
-    google: !!(window.google && google.visualization),
-  };
-
-  // ---- Highcharts
-  if (window.Highcharts && Highcharts.charts) {
-    Highcharts.charts.filter(Boolean).forEach(c => {
-      const title = (c.title && c.title.textStr) || '';
-      const yt = (c.yAxis && c.yAxis[0] && c.yAxis[0].axisTitle &&
-                  c.yAxis[0].axisTitle.textStr) || '';
-      const series = c.series.map(s => {
-        const ax = s.xAxis || {};
-        const cats = ax.categories;
-        const dt = ax.isDatetimeAxis || (ax.options && ax.options.type === 'datetime');
-        const xs = s.xData || [], ys = s.yData || [];
-        return {
-          name: s.name || '',
-          points: xs.map((x, i) => [
-            (cats && cats[x] !== undefined) ? String(cats[x])
-              : (dt ? Highcharts.dateFormat('%Y-%m-%d %H:%M', x) : x),
-            ys[i]
-          ])
-        };
-      });
-      charts.push({lib: 'highcharts', title: title + ' ' + yt, series});
-    });
-  }
-
-  // ---- Chart.js
-  if (window.Chart && Chart.instances) {
-    Object.values(Chart.instances).forEach(c => {
-      const o = c.options || {};
-      const title = (o.plugins && o.plugins.title && o.plugins.title.text) ||
-                    (o.title && o.title.text) || '';
-      const labels = (c.data && c.data.labels) || [];
-      const series = (c.data.datasets || []).map(d => ({
-        name: d.label || '',
-        points: (d.data || []).map((v, i) =>
-          (v && typeof v === 'object' && 'y' in v) ? [v.x, v.y] : [labels[i], v])
-      }));
-      charts.push({lib: 'chartjs', title: String(title), series});
-    });
-  }
-
-  // ---- ECharts
-  if (window.echarts) {
-    document.querySelectorAll('[_echarts_instance_]').forEach(el => {
-      const inst = echarts.getInstanceByDom(el);
-      if (!inst) return;
-      const opt = inst.getOption();
-      const title = (opt.title && opt.title[0] && opt.title[0].text) || '';
-      const xs = (opt.xAxis && opt.xAxis[0] && opt.xAxis[0].data) || [];
-      const series = (opt.series || []).map(s => ({
-        name: s.name || '',
-        points: (s.data || []).map((v, i) => {
-          if (Array.isArray(v)) return [v[0], v[1]];
-          if (v && typeof v === 'object' && 'value' in v)
-            return Array.isArray(v.value) ? [v.value[0], v.value[1]] : [xs[i], v.value];
-          return [xs[i], v];
-        })
-      }));
-      charts.push({lib: 'echarts', title: String(title), series});
-    });
-  }
-
-  // ---- ApexCharts
-  if (window.Apex && Apex._chartInstances) {
-    Apex._chartInstances.forEach(i => {
-      const w = i.chart.w, cfg = w.config;
-      const cats = (cfg.xaxis && cfg.xaxis.categories) || w.globals.labels || [];
-      const series = (cfg.series || []).map(s => ({
-        name: s.name || '',
-        points: (s.data || []).map((v, k) =>
-          (v && typeof v === 'object' && 'y' in v) ? [v.x, v.y] : [cats[k], v])
-      }));
-      charts.push({lib: 'apexcharts',
-                   title: String((cfg.title && cfg.title.text) || ''), series});
-    });
-  }
-
-  // ---- Plotly
-  document.querySelectorAll('.js-plotly-plot').forEach(el => {
-    const t = (el.layout && el.layout.title &&
-               (el.layout.title.text || el.layout.title)) || '';
-    charts.push({lib: 'plotly', title: String(t),
-      series: (el.data || []).map(tr => ({
-        name: tr.name || '',
-        points: (tr.x || []).map((x, i) => [x, (tr.y || [])[i]])
-      }))});
-  });
-
-  return {libs, charts};
-}
-"""
+# SYNOP code table 4019 (tR): duration the rainfall amount covers, in hours
+RAIN_PERIOD_H = {"1": 6, "2": 12, "3": 18, "4": 24, "5": 1,
+                 "6": 2, "7": 3, "8": 9, "9": 15}
 
 
 def to_float(v):
-    if isinstance(v, (list, tuple)) and v:
-        v = v[-1]
     try:
         f = float(str(v).replace(",", "").strip())
         return None if f != f else f
@@ -151,55 +52,67 @@ def to_float(v):
         return None
 
 
-def norm_time(x):
-    """Normalise an x value to 'YYYY-MM-DD HH:MM' when possible."""
-    if isinstance(x, (int, float)) and x > 1e11:  # epoch ms
-        return datetime.fromtimestamp(x / 1000, DHAKA).strftime("%Y-%m-%d %H:%M")
-    s = str(x).strip()
-    try:
-        return datetime.fromisoformat(s.replace("Z", "")).strftime("%Y-%m-%d %H:%M")
-    except ValueError:
-        return s
-
-
-def classify(chart):
-    text = (chart["title"] + " " + " ".join(s["name"] for s in chart["series"])).lower()
-    if "humid" in text:
-        return "humidity_pct"
-    if "rain" in text:
-        return "rainfall_mm"
-    if "temp" in text:
-        return "temperature_c"
+def _parse_rain_group(groups):
+    """6RRRtR -> (mm, period_hours) or None."""
+    for tok in groups:
+        m = re.fullmatch(r"6(\d{3})([\d/])", tok)
+        if not m:
+            continue
+        rrr = int(m.group(1))
+        if rrr <= 989:
+            mm = float(rrr)
+        elif rrr == 990:
+            mm = 0.0                      # trace
+        else:
+            mm = (rrr - 990) / 10         # 991-999 = 0.1-0.9 mm
+        return mm, RAIN_PERIOD_H.get(m.group(2))
     return None
 
 
-def build_table(charts):
-    """Map charts -> fields, then merge all series by timestamp."""
-    charts = [c for c in charts if any(s["points"] for s in c["series"])]
-    mapping = {}
-    for i, c in enumerate(charts):
-        field = classify(c)
-        if field and field not in mapping:
-            mapping[field] = c
-    # fallback by page order if titles didn't identify everything
-    if len(mapping) < 3 and len(charts) >= 3:
-        mapping = {f: charts[i] for i, f in enumerate(PAGE_ORDER)}
-        print("WARNING: chart titles not recognised; using page order "
-              "(temperature, humidity, rainfall).")
+def decode_synop(rbody):
+    """Return (temperature_c, rainfall_mm, rain_period_h) from a SYNOP report."""
+    body = str(rbody).split("=")[0]
+    tokens = body.split()
+    if "AAXX" not in tokens:
+        return None, None, None
+    g = tokens[tokens.index("AAXX") + 1:]   # YYGGiw, IIiii, iihVV, Nddff, groups...
+    if len(g) < 5:
+        return None, None, None
 
-    merged = {}
-    for field, chart in mapping.items():
-        series = next(s for s in chart["series"] if s["points"])
-        for x, y in series["points"]:
-            merged.setdefault(norm_time(x), {})[field] = to_float(y)
-        print(f"{field}: chart='{chart['title'].strip()}' ({chart['lib']}), "
-              f"{len(series['points'])} points, "
-              f"first={series['points'][0]}, last={series['points'][-1]}")
-    return dict(sorted(merged.items()))
+    # temperature: 1 sn TTT  (sn 0 = +, 1 = -), tenths of a degree
+    temp = None
+    for tok in g[4:]:
+        m = re.fullmatch(r"1([01])(\d{3})", tok)
+        if m:
+            temp = int(m.group(2)) / 10 * (-1 if m.group(1) == "1" else 1)
+            break
+
+    # rainfall: indicator ir = first digit of the iihVV group
+    ir = g[2][0] if g[2] else "/"
+    if "333" in g:
+        k = g.index("333")
+        sec1, sec3 = g[4:k], g[k + 1:]
+    else:
+        sec1, sec3 = g[4:], []
+
+    rain = period = None
+    if ir == "3":                  # precipitation omitted: amount is zero
+        rain = 0.0
+    elif ir in ("0", "1"):
+        res = _parse_rain_group(sec1) or _parse_rain_group(sec3)
+        if res:
+            rain, period = res
+    elif ir == "2":
+        res = _parse_rain_group(sec3)
+        if res:
+            rain, period = res
+    # ir == "4": rainfall not available -> None
+    return temp, rain, period
 
 
-def scrape():
-    json_calls = []
+def fetch_rows():
+    """Open the page and capture the JSON the site itself requests."""
+    holder, seen = {}, []
     with sync_playwright() as p:
         browser = p.chromium.launch()
         ctx = browser.new_context(
@@ -210,39 +123,56 @@ def scrape():
         page = ctx.new_page()
 
         def on_response(resp):
-            try:
-                if "json" in resp.headers.get("content-type", "") or resp.url.endswith(".json"):
-                    json_calls.append({"url": resp.url, "body": resp.json()})
-            except Exception:
-                pass
+            u = resp.url
+            if "public.php" not in u:
+                return
+            seen.append(u)
+            if "public=lastdata" in u and f"stCode={ST_CODE}" in u and "rows=true" in u:
+                try:
+                    holder["json"] = resp.json()
+                except Exception:
+                    pass
 
         page.on("response", on_response)
         page.goto(URL, wait_until="networkidle", timeout=90_000)
-
-        # wait until at least 3 charts have data (up to 45 s)
-        result = {"libs": {}, "charts": []}
-        for _ in range(15):
-            page.wait_for_timeout(3_000)
-            result = page.evaluate(JS_EXTRACT)
-            filled = [c for c in result["charts"] if any(s["points"] for s in c["series"])]
-            if len(filled) >= 3:
+        for _ in range(20):
+            if "json" in holder:
                 break
-
-        print("Chart libraries detected:", result["libs"])
-        print("Charts found:", len(result["charts"]))
-
-        if DEBUG_DUMP:
-            with open("debug_dump.json", "w", encoding="utf-8") as f:
-                json.dump({"libs": result["libs"], "charts": result["charts"],
-                           "json_calls": json_calls,
-                           "visible_text": page.inner_text("body")},
-                          f, ensure_ascii=False, indent=2, default=str)
-            print("JSON endpoints seen:")
-            for c in json_calls:
-                print("  ", c["url"])
-
+            page.wait_for_timeout(2_000)
         browser.close()
-    return result["charts"]
+
+    print("public.php calls seen:", *seen, sep="\n  ")
+    if DEBUG_DUMP:
+        with open("debug_dump.json", "w", encoding="utf-8") as f:
+            json.dump({"calls": seen, "lastdata": holder.get("json")},
+                      f, ensure_ascii=False, indent=2)
+    if "json" not in holder:
+        return []
+    rows = (holder["json"].get("data") or {}).get("row") or []
+    return [r for r in rows if str(r.get("stCode")) == ST_CODE]
+
+
+def build_table(rows, scraped_at):
+    out = []
+    for r in rows:
+        try:
+            t_utc = datetime.strptime(r["date_time"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+        except (KeyError, ValueError):
+            continue
+        temp, rain, period = decode_synop(r.get("rbody", ""))
+        out.append([
+            t_utc.strftime("%Y-%m-%d %H:%M"),
+            t_utc.astimezone(DHAKA).strftime("%Y-%m-%d %H:%M"),
+            "" if temp is None else temp,
+            "" if to_float(r.get("humidity")) is None else to_float(r.get("humidity")),
+            "" if rain is None else rain,
+            "" if period is None else period,
+            r.get("r_day", ""),
+            scraped_at,
+            "Dhaka (41923)",
+            r.get("rbody", ""),
+        ])
+    return sorted(out, key=lambda x: x[0])
 
 
 def get_sheet():
@@ -255,34 +185,35 @@ def get_sheet():
         ws = sh.worksheet(SHEET_TAB)
     except gspread.WorksheetNotFound:
         ws = sh.add_worksheet(SHEET_TAB, rows=5000, cols=len(HEADER))
-    if not ws.get_all_values():
+    values = ws.get_all_values()
+    if not values:
         ws.append_row(HEADER)
+    elif values[0][:len(HEADER)] != HEADER:
+        sys.exit(f"ERROR: tab '{SHEET_TAB}' already has different columns. "
+                 "Delete/rename that tab (or set a new SHEET_TAB) and re-run.")
     return ws
 
 
 def main():
-    charts = scrape()
-    table = build_table(charts)
-    if not table:
-        print("ERROR: no chart data found. Re-run with debug=1 and inspect debug_dump.json.")
+    rows = fetch_rows()
+    if not rows:
+        print("ERROR: lastdata response not captured. Re-run with debug=1.")
         sys.exit(1)
+
+    now = datetime.now(DHAKA).strftime("%Y-%m-%d %H:%M")
+    table = build_table(rows, now)
+    print(f"Observations received: {len(table)} "
+          f"({table[0][0]} -> {table[-1][0]} UTC)")
+    print("Latest:", table[-1][:6])
 
     ws = get_sheet()
     existing = set(ws.col_values(1)[1:])
-    now = datetime.now(DHAKA).strftime("%Y-%m-%d %H:%M")
-
-    rows = []
-    for t, vals in table.items():
-        if t in existing:
-            continue
-        rows.append([t] + ["" if vals.get(f) is None else vals[f] for f in FIELDS]
-                    + [now, "Dhaka (41923)"])
-
-    if rows:
-        ws.append_rows(rows, value_input_option="USER_ENTERED")
-        print(f"Appended {len(rows)} new rows ({rows[0][0]} -> {rows[-1][0]}).")
+    new_rows = [r for r in table if r[0] not in existing]
+    if new_rows:
+        ws.append_rows(new_rows, value_input_option="USER_ENTERED")
+        print(f"Appended {len(new_rows)} new rows.")
     else:
-        print("No new timestamps; nothing appended.")
+        print("No new observations; nothing appended.")
 
 
 if __name__ == "__main__":
