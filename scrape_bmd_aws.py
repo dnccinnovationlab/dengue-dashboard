@@ -210,8 +210,13 @@ def get_sheet():
     if not values:
         ws.append_row(HEADER)
     elif values[0][:len(HEADER)] != HEADER:
-        sys.exit(f"ERROR: tab '{SHEET_TAB}' already has different columns. "
-                 "Delete/rename that tab (or set a new SHEET_TAB) and re-run.")
+        if len(values) <= 1:
+            # tab holds only an old/foreign header and no data: safe to replace it
+            print("Tab has only an old header row; replacing it with the new columns.")
+            ws.update(range_name="A1", values=[HEADER])
+        else:
+            sys.exit(f"ERROR: tab '{SHEET_TAB}' already has data with different "
+                     "columns. Rename that tab (or set a new SHEET_TAB) and re-run.")
     return ws
 
 
