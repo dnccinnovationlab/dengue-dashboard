@@ -19,7 +19,7 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import gspread
@@ -177,6 +177,51 @@ def build_table(rows, scraped_at):
     return sorted(out, key=lambda x: x[0])
 
 
+def norm_time(v):
+    """Normalise a cell value to 'YYYY-MM-DD HH:MM'.
+    Handles text and Google Sheets date serial numbers."""
+    if isinstance(v, (int, float)):
+        dt = datetime(1899, 12, 30) + timedelta(days=float(v), seconds=30)
+        return dt.strftime("%Y-%m-%d %H:%M")
+    t = str(v).strip()
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(t, fmt).strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            pass
+    return t
+
+
+def clean_sheet(ws):
+    """Remove duplicate observations and turn date cells back into plain text."""
+    values = ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
+    if len(values) < 2:
+        return
+    header, body = values[0], values[1:]
+    seen, cleaned, changed = set(), [], False
+    for row in body:
+        row = list(row) + [""] * (len(HEADER) - len(row))
+        if row[0] == "":
+            changed = True
+            continue
+        key = norm_time(row[0])
+        if key in seen:
+            changed = True
+            continue
+        seen.add(key)
+        for i in (0, 1):
+            if row[i] != "":
+                n = norm_time(row[i])
+                if n != row[i]:
+                    changed = True
+                row[i] = n
+        cleaned.append(row)
+    if changed:
+        ws.clear()
+        ws.update(range_name="A1", values=[header] + cleaned, raw=True)
+        print(f"Cleaned sheet: {len(body)} -> {len(cleaned)} rows (duplicates removed).")
+
+
 def load_credentials_json():
     """Accept the secret under either name and fail with a clear message."""
     raw = (os.environ.get("GSHEET_JSON")
@@ -217,6 +262,7 @@ def get_sheet():
         else:
             sys.exit(f"ERROR: tab '{SHEET_TAB}' already has data with different "
                      "columns. Rename that tab (or set a new SHEET_TAB) and re-run.")
+    clean_sheet(ws)
     return ws
 
 
@@ -233,10 +279,11 @@ def main():
     print("Latest:", table[-1][:6])
 
     ws = get_sheet()
-    existing = set(ws.col_values(1)[1:])
+    existing = {norm_time(v) for v in
+                ws.col_values(1, value_render_option="UNFORMATTED_VALUE")[1:] if v != ""}
     new_rows = [r for r in table if r[0] not in existing]
     if new_rows:
-        ws.append_rows(new_rows, value_input_option="USER_ENTERED")
+        ws.append_rows(new_rows, value_input_option="RAW")
         print(f"Appended {len(new_rows)} new rows.")
     else:
         print("No new observations; nothing appended.")
