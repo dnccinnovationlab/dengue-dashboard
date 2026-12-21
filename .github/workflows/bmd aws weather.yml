@@ -2,7 +2,7 @@ name: BMD AWS Weather to Google Sheets
 
 on:
   schedule:
-    - cron: "45 */3 * * *"   # every 3 hours at :45 UTC (BDT = UTC+6)
+    - cron: "45 * * * *"   # every hour at :45 UTC (BDT = UTC+6)
   workflow_dispatch:
     inputs:
       debug:
